@@ -1,12 +1,21 @@
 /*
- * CH32V003J4M6 (SOP-8) drives 5x6 LED matrix
+ * Christmas Tree LED Effects
  *
- * Reference:
+ * A CH32V003J4M6 (SOP-8) drives 30 red/orange/yellow LEDs arranged as a
+ * Christmas tree, using six GPIO pins and Charlieplexing: one LED is lit
+ * at a time and scanned fast enough to look continuous, with 16 PWM
+ * brightness steps plus off. See README.md for the LED layout and the
+ * list of 22 effects.
+ *
+ * Adapted from the author's CH32V003 Tristate Multiplexing LED project:
+ *  - https://github.com/limingjie/CH32V003-Tristate-Multiplexing-LED
+ *
+ * References:
  *  - https://github.com/cnlohr/ch32v003fun/tree/master/examples/systick_irq
  *  - http://www.technoblogy.com/show?2H0K
  *  - https://en.wikipedia.org/wiki/Charlieplexing
  *
- * Aug 2023 by Li Mingjie
+ * by Li Mingjie
  *  - Email:  limingjie@outlook.com
  *  - GitHub: https://github.com/limingjie/
  */
@@ -14,19 +23,22 @@
 #include "ch32v003fun.h"
 #include "ch32v003_GPIO_branchless.h"
 
-// Bit definitions for systick regs
-#define SYSTICK_SR_CNTIF   (1 << 0)
-#define SYSTICK_CTLR_STE   (1 << 0)
-#define SYSTICK_CTLR_STIE  (1 << 1)
-#define SYSTICK_CTLR_STCLK (1 << 2)
-#define SYSTICK_CTLR_STRE  (1 << 3)
-#define SYSTICK_CTLR_SWIE  (1 << 31)
+// SysTick register bits used below.
+#define SYSTICK_CTLR_STE   (1 << 0)  // counter enable
+#define SYSTICK_CTLR_STIE  (1 << 1)  // interrupt enable
+#define SYSTICK_CTLR_STCLK (1 << 2)  // clock source: HCLK (not HCLK/8)
 
 #define LED_MATRIX_NUM_PINS 6
 #define LED_MATRIX_SIZE     (LED_MATRIX_NUM_PINS * (LED_MATRIX_NUM_PINS - 1))
 #define LED_PWM_CYCLES      16
+#define LED_BRIGHTNESS_MAX  LED_PWM_CYCLES  // levels run 0 (off) .. 16 (full)
 
-uint8_t pins[LED_MATRIX_NUM_PINS] = {
+// SOP-8 bonded pins: physical pin 8 bonds PD1 (SWIO) + PD4 + PD5 together,
+// and pin 1 bonds PA1 + PD6. Drive only ONE bonded GPIO per pad (PD5 and
+// PA1 here) and leave the others as inputs, or the output drivers fight
+// each other on the same pad. Note IO4 is therefore also the SWIO
+// programming pin; see the programming notes in README.md.
+static const uint8_t pins[LED_MATRIX_NUM_PINS] = {
     GPIOv_from_PORT_PIN(GPIO_port_C, 1),  // IO1
     GPIOv_from_PORT_PIN(GPIO_port_C, 2),  // IO2
     GPIOv_from_PORT_PIN(GPIO_port_C, 4),  // IO3
@@ -35,7 +47,7 @@ uint8_t pins[LED_MATRIX_NUM_PINS] = {
     GPIOv_from_PORT_PIN(GPIO_port_A, 2),  // IO6
 };
 
-// Tree-layout glyph indexes.
+// Indexes into font[] below.
 enum
 {
     FONT_HEART = 0,
@@ -57,59 +69,63 @@ enum
 };
 
 #define TREE_ALL_LEDS ((1u << LED_MATRIX_SIZE) - 1u)
-#define TREE_OUTLINE_LEDS ((1u << 0) | (0x03u << 1) | (0x05u << 3) | (0x09u << 6) | \
-                           (0x11u << 10) | (0x11u << 15) | (0x11u << 20) | (0x11u << 25))
-#define TREE_HEART_LEDS ((0x1bu << 10) | (0x15u << 15) | (0x0au << 20) | (0x04u << 25))
+#define TREE_OUTLINE_LEDS                                                                                     \
+    ((1u << 0) | (0x03u << 1) | (0x05u << 3) | (0x09u << 6) | (0x11u << 10) | (0x11u << 15) | (0x11u << 20) | \
+     (0x11u << 25))
+#define TREE_HEART_LEDS      ((0x1bu << 10) | (0x15u << 15) | (0x0au << 20) | (0x04u << 25))
 #define TREE_HEART_FULL_LEDS ((0x1bu << 10) | (0x1fu << 15) | (0x0eu << 20) | (0x04u << 25))
-#define TREE_RED_LEDS ((1u << 0) | (0x0fu << 6) | (0x1fu << 20))
-#define TREE_ORANGE_LEDS ((0x03u << 1) | (0x1fu << 10) | (0x1fu << 25))
-#define TREE_YELLOW_LEDS ((0x07u << 3) | (0x1fu << 15))
-#define TREE_ROW_COUNT 8
+#define TREE_RED_LEDS        ((1u << 0) | (0x0fu << 6) | (0x1fu << 20))
+#define TREE_ORANGE_LEDS     ((0x03u << 1) | (0x1fu << 10) | (0x1fu << 25))
+#define TREE_YELLOW_LEDS     ((0x07u << 3) | (0x1fu << 15))
+#define TREE_ROW_COUNT       8
 #define TREE_CANDLE_WICK_LED 12
-#define TREE_CANDLE_WICK (1u << TREE_CANDLE_WICK_LED)
-#define TREE_CANDLE_BODY ((0x0eu << 15) | (0x0eu << 20) | (0x0eu << 25))
-#define TREE_CANDLE_FLAME_A (TREE_CANDLE_WICK | TREE_CANDLE_BODY | (1u << 0) | (0x01u << 1) | \
-                             (0x03u << 3) | (0x06u << 6))
-#define TREE_CANDLE_FLAME_B (TREE_CANDLE_WICK | TREE_CANDLE_BODY | (1u << 0) | (0x02u << 1) | \
-                             (0x06u << 3) | (0x06u << 6))
-#define TREE_CANDLE_FLAME_GLOW (TREE_CANDLE_WICK | TREE_CANDLE_BODY | (1u << 0) | (0x03u << 1) | \
-                                (0x07u << 3) | (0x06u << 6))
+#define TREE_CANDLE_WICK     (1u << TREE_CANDLE_WICK_LED)
+#define TREE_CANDLE_BODY     ((0x0eu << 15) | (0x0eu << 20) | (0x0eu << 25))
+#define TREE_CANDLE_FLAME_A \
+    (TREE_CANDLE_WICK | TREE_CANDLE_BODY | (1u << 0) | (0x01u << 1) | (0x03u << 3) | (0x06u << 6))
+#define TREE_CANDLE_FLAME_B \
+    (TREE_CANDLE_WICK | TREE_CANDLE_BODY | (1u << 0) | (0x02u << 1) | (0x06u << 3) | (0x06u << 6))
+#define TREE_CANDLE_FLAME_GLOW \
+    (TREE_CANDLE_WICK | TREE_CANDLE_BODY | (1u << 0) | (0x03u << 1) | (0x07u << 3) | (0x06u << 6))
 
 // Each mask bit is the listed physical LED number; row lengths are 1, 2, 3, 4, 5, 5, 5, 5.
 static const uint32_t font[] = {
-    TREE_HEART_LEDS,                                   // heart outline
-    TREE_ALL_LEDS,                                      // all three color groups / full tree
-    TREE_OUTLINE_LEDS,                                  // tree outline
-    (1u << 0) | (0x03u << 1) | (1u << 4) | (0x06u << 6) | (0x0eu << 10) |
-        (0x0eu << 15) | (0x0eu << 20) | (0x0eu << 25), // centered tree core
-    (1u << 0) | (0x03u << 1) | (0x05u << 3) | (0x06u << 6), // star topper
-    TREE_CANDLE_FLAME_A,                               // candle flame leaning left
-    TREE_CANDLE_FLAME_B,                               // candle flame leaning right
-    0x2aaaaaaau & TREE_ALL_LEDS,                        // ornament twinkle A
-    0x15555555u & TREE_ALL_LEDS,                        // ornament twinkle B
-    TREE_RED_LEDS,                                      // all red LEDs
-    TREE_ORANGE_LEDS,                                  // all orange LEDs
-    TREE_YELLOW_LEDS,                                  // all yellow LEDs
-    TREE_RED_LEDS | TREE_ORANGE_LEDS,                  // red and orange
-    TREE_RED_LEDS | TREE_YELLOW_LEDS,                  // red and yellow
-    TREE_ORANGE_LEDS | TREE_YELLOW_LEDS,               // orange and yellow
-    0b00000000000000000000000000000000,  // 0x20 space
+    TREE_HEART_LEDS,    // heart outline
+    TREE_ALL_LEDS,      // all three color groups / full tree
+    TREE_OUTLINE_LEDS,  // tree outline
+    (1u << 0) | (0x03u << 1) | (1u << 4) | (0x06u << 6) | (0x0eu << 10) | (0x0eu << 15) | (0x0eu << 20) |
+        (0x0eu << 25),                                       // centered tree core
+    (1u << 0) | (0x03u << 1) | (0x05u << 3) | (0x06u << 6),  // star topper
+    TREE_CANDLE_FLAME_A,                                     // candle flame leaning left
+    TREE_CANDLE_FLAME_B,                                     // candle flame leaning right
+    0x2aaaaaaau & TREE_ALL_LEDS,                             // ornament twinkle A
+    0x15555555u & TREE_ALL_LEDS,                             // ornament twinkle B
+    TREE_RED_LEDS,                                           // all red LEDs
+    TREE_ORANGE_LEDS,                                        // all orange LEDs
+    TREE_YELLOW_LEDS,                                        // all yellow LEDs
+    TREE_RED_LEDS | TREE_ORANGE_LEDS,                        // red and orange
+    TREE_RED_LEDS | TREE_YELLOW_LEDS,                        // red and yellow
+    TREE_ORANGE_LEDS | TREE_YELLOW_LEDS,                     // orange and yellow
+    0,                                                       // blank (all LEDs off)
 };
 
 static const uint8_t tree_row_starts[TREE_ROW_COUNT] = {0, 1, 3, 6, 10, 15, 20, 25};
 static const uint8_t tree_row_widths[TREE_ROW_COUNT] = {1, 2, 3, 4, 5, 5, 5, 5};
-static const uint8_t candy_cane_rows[] = {0, 1, 3, 4, 6, 7};
+static const uint8_t candy_cane_rows[]               = {0, 1, 3, 4, 6, 7};
 
-// Effects
-static uint8_t effects[][LED_MATRIX_SIZE] = {
-    {16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, // Bouncing star
-    {16, 12, 8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, // Comet head and trailing fade
+// Brightness profiles for the LED-order chase (effect 1) and the comet
+// chase (effect 2): brightness by distance behind the moving head.
+static const uint8_t effects[][LED_MATRIX_SIZE] = {
+    {16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},  // single dot
+    {16, 12, 8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     0,  0,  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},  // comet head with fading tail
 };
 
-// PWM duty cycles of LEDs
-uint8_t led_duty_cycles[LED_MATRIX_SIZE];
+// Per-LED brightness levels (0..LED_BRIGHTNESS_MAX). Written by the main
+// loop and read by the SysTick ISR, hence volatile.
+static volatile uint8_t led_duty_cycles[LED_MATRIX_SIZE];
 
-static inline void led_matrix_run();
+static inline void led_matrix_run(void);
 
 // Start up the SysTick IRQ
 void systick_init(void)
@@ -120,7 +136,8 @@ void systick_init(void)
     // Enable the SysTick IRQ
     NVIC_EnableIRQ(SysTicK_IRQn);
 
-    // Set the tick interval
+    // Tick at 50 kHz. One frame is 30 LEDs x 16 PWM cycles = 480 ticks,
+    // so the tree refreshes at about 104 Hz.
     SysTick->CMP = (FUNCONF_SYSTEM_CORE_CLOCK / 50000) - 1;
 
     // Start at zero
@@ -130,11 +147,11 @@ void systick_init(void)
     SysTick->CTLR = SYSTICK_CTLR_STE | SYSTICK_CTLR_STIE | SYSTICK_CTLR_STCLK;
 }
 
-// SysTick ISR just counts ticks
+// SysTick ISR: advance the LED scan by one PWM cycle.
 __attribute__((interrupt)) void SysTick_Handler(void)
 {
-    // Move the compare further ahead in time. as a warning, if more than this length of time
-    // passes before triggering, you may miss your interrupt.
+    // Move the compare point one tick ahead. If more than one tick period
+    // passes before this runs, an interrupt can be missed.
     SysTick->CMP += (FUNCONF_SYSTEM_CORE_CLOCK / 50000);
 
     // Clear IRQ
@@ -143,7 +160,7 @@ __attribute__((interrupt)) void SysTick_Handler(void)
     led_matrix_run();
 }
 
-static inline void led_matrix_init()
+static inline void led_matrix_init(void)
 {
     GPIO_port_enable(GPIO_port_A);
     GPIO_port_enable(GPIO_port_C);
@@ -155,20 +172,20 @@ static inline void led_matrix_init()
     }
 }
 
-static inline void led_matrix_run()
+static inline void led_matrix_run(void)
 {
-    static uint8_t  cycle = 0, row = 0, column = 0;
-    static uint8_t *led = led_duty_cycles;
+    static uint8_t           cycle = 0, row = 0, column = 0;
+    static volatile uint8_t* led = led_duty_cycles;
 
-    // Turn off the LED by put column pin in high impedance mode.
-    // Put it at the beginning to avoid blink on cycle 0, although not noticeable.
+    // Turn the LED off by putting the column pin in high-impedance mode.
+    // Done first so a level-0 LED never blinks on at cycle 0.
     if (cycle == *led)
     {
         GPIO_pinMode(pins[column], GPIO_pinMode_I_floating, GPIO_Speed_10MHz);
     }
     else if (cycle == 0)  // Initialization or moved to the next LED.
     {
-        // Pull down the row pin and pull up the column pin to turn on the LED.
+        // Row pin low (cathode), column pin high (anode): LED on.
         GPIO_pinMode(pins[row], GPIO_pinMode_O_pushPull, GPIO_Speed_10MHz);
         GPIO_digitalWrite(pins[row], low);
         GPIO_pinMode(pins[column], GPIO_pinMode_O_pushPull, GPIO_Speed_10MHz);
@@ -181,7 +198,7 @@ static inline void led_matrix_run()
         cycle = 0;
         led++;
 
-        // Put the current column pin in high impedance mode.
+        // Release the column pin before moving on.
         GPIO_pinMode(pins[column], GPIO_pinMode_I_floating, GPIO_Speed_10MHz);
 
         // The column and row cannot be the same pin.
@@ -195,7 +212,7 @@ static inline void led_matrix_run()
         {
             column = 0;
 
-            // Put the current row pin in high impedance mode.
+            // Release the row pin before moving on.
             GPIO_pinMode(pins[row], GPIO_pinMode_I_floating, GPIO_Speed_10MHz);
 
             // Reset to the first LED.
@@ -211,7 +228,7 @@ static inline void led_matrix_run()
 
 static void led_show_level_mask(uint32_t mask, uint8_t level)
 {
-    uint8_t *led = led_duty_cycles;
+    volatile uint8_t* led = led_duty_cycles;
     for (uint8_t line = 0; line < LED_MATRIX_NUM_PINS; line++)
     {
         for (uint8_t pixel = 0; pixel < LED_MATRIX_NUM_PINS - 1; pixel++)
@@ -224,7 +241,7 @@ static void led_show_level_mask(uint32_t mask, uint8_t level)
 
 static void led_show_mask(uint32_t mask)
 {
-    led_show_level_mask(mask, 16);
+    led_show_level_mask(mask, LED_BRIGHTNESS_MAX);
 }
 
 #ifdef DEBUG_EFFECT_MARKERS
@@ -232,7 +249,7 @@ static void show_effect_marker(uint8_t effect_number)
 {
     while (effect_number > 0)
     {
-        uint8_t dots = effect_number > LED_MATRIX_SIZE ? LED_MATRIX_SIZE : effect_number;
+        uint8_t  dots = effect_number > LED_MATRIX_SIZE ? LED_MATRIX_SIZE : effect_number;
         uint32_t mask = (1u << dots) - 1u;
 
         for (uint8_t flash = 0; flash < 3; flash++)
@@ -246,7 +263,7 @@ static void show_effect_marker(uint8_t effect_number)
     }
 }
 #else
-#define show_effect_marker(effect_number) ((void)(effect_number))
+    #define show_effect_marker(effect_number) ((void)(effect_number))
 #endif
 
 static void led_show_font(uint8_t index)
@@ -331,7 +348,7 @@ static uint32_t tree_row_mask(uint8_t row)
 
 static uint32_t tree_row_edges_mask(uint8_t row)
 {
-    uint8_t left = tree_row_starts[row];
+    uint8_t left  = tree_row_starts[row];
     uint8_t right = left + tree_row_widths[row] - 1;
     return (1u << left) | (1u << right);
 }
@@ -360,7 +377,7 @@ static void show_row_twinkle_wave(void)
         for (uint8_t row = 0; row < TREE_ROW_COUNT; row++)
         {
             uint8_t distance = row > center ? row - center : center - row;
-            uint8_t level = distance < 4 ? 16 - distance * 4 : 0;
+            uint8_t level    = distance < 4 ? 16 - distance * 4 : 0;
             for (uint8_t column = 0; column < tree_row_widths[row]; column++)
             {
                 led_duty_cycles[tree_row_starts[row] + column] = level;
@@ -396,7 +413,8 @@ static void show_row_comet(uint8_t column, uint8_t from_right)
     for (uint8_t row = 0; row < TREE_ROW_COUNT; row++)
     {
         uint8_t width = tree_row_widths[row];
-        uint8_t head = column < width ? column : width - 1;
+        uint8_t head  = column < width ? column : width - 1;
+
         led_duty_cycles[tree_row_starts[row] + head] = 16;
         for (uint8_t trail = 1; trail <= sizeof(trail_levels) / sizeof(trail_levels[0]); trail++)
         {
@@ -437,7 +455,7 @@ static void show_color_sequence_scan(void)
 
 static uint32_t tree_center_triangle_mask(uint8_t radius)
 {
-    uint32_t mask = 0;
+    uint32_t      mask       = 0;
     const uint8_t center_row = TREE_ROW_COUNT / 2;
     for (uint8_t row = 0; row < TREE_ROW_COUNT; row++)
     {
@@ -477,8 +495,7 @@ static void show_center_triangle_expand(void)
     }
 }
 
-static void show_border_trace_comet(uint32_t filled, const uint8_t *path,
-                                    uint8_t head_index, uint8_t path_length)
+static void show_border_trace_comet(uint32_t filled, const uint8_t* path, uint8_t head_index, uint8_t path_length)
 {
     static const uint8_t tail_levels[] = {10, 6, 3};
     led_show_level_mask(filled, 8);
@@ -496,11 +513,10 @@ static void show_border_trace_comet(uint32_t filled, const uint8_t *path,
 static void show_border_to_center_fill(void)
 {
     static const uint8_t trace_path[] = {
-        0, 1, 3, 6, 10, 15, 20, 25, 26, 27, 28, 29, 24, 19, 14, 9, 5, 2,
-        4, 7, 11, 16, 21, 22, 23, 18, 13, 8, 12, 17,
+        0, 1, 3, 6, 10, 15, 20, 25, 26, 27, 28, 29, 24, 19, 14, 9, 5, 2, 4, 7, 11, 16, 21, 22, 23, 18, 13, 8, 12, 17,
     };
     const uint8_t path_length = sizeof(trace_path) / sizeof(trace_path[0]);
-    uint32_t mask = 0;
+    uint32_t      mask        = 0;
 
     for (uint8_t step = 0; step < path_length; step++)
     {
@@ -541,7 +557,7 @@ static void show_fireworks(void)
         Delay_Ms(90);
     }
 
-    uint32_t burst = 0;
+    uint32_t             burst           = 0;
     static const uint8_t launch_levels[] = {6, 8, 10, 12, 14, 16, 16, 16};
     for (uint8_t row = 0; row < TREE_ROW_COUNT; row++)
     {
@@ -574,9 +590,7 @@ static void show_fireworks(void)
     {
         for (uint8_t row = 0; row < TREE_ROW_COUNT; row++)
         {
-            uint8_t distance = row > TREE_ROW_COUNT / 2
-                                   ? row - TREE_ROW_COUNT / 2
-                                   : TREE_ROW_COUNT / 2 - row;
+            uint8_t distance = row > TREE_ROW_COUNT / 2 ? row - TREE_ROW_COUNT / 2 : TREE_ROW_COUNT / 2 - row;
             if (distance == radius)
             {
                 burst |= tree_row_mask(row);
@@ -618,8 +632,11 @@ static void show_fireworks(void)
     }
 
     static const uint32_t color_bursts[] = {
-        TREE_RED_LEDS, TREE_ORANGE_LEDS, TREE_YELLOW_LEDS,
-        TREE_RED_LEDS | TREE_YELLOW_LEDS, TREE_ORANGE_LEDS | TREE_YELLOW_LEDS,
+        TREE_RED_LEDS,
+        TREE_ORANGE_LEDS,
+        TREE_YELLOW_LEDS,
+        TREE_RED_LEDS | TREE_YELLOW_LEDS,
+        TREE_ORANGE_LEDS | TREE_YELLOW_LEDS,
     };
     static const uint8_t color_burst_levels[] = {16, 12, 9, 14, 11};
     for (uint8_t round = 0; round < 2; round++)
@@ -678,8 +695,8 @@ static void show_color_wave(void)
 {
     for (uint8_t step = 0; step < 11; step++)
     {
-        uint8_t first_row = step < TREE_ROW_COUNT - 2 ? step : 10 - step;
-        uint32_t band = 0;
+        uint8_t  first_row = step < TREE_ROW_COUNT - 2 ? step : 10 - step;
+        uint32_t band      = 0;
         for (uint8_t offset = 0; offset < 3; offset++)
         {
             band |= tree_row_mask(first_row + offset);
@@ -764,8 +781,8 @@ static void show_multiplying_balls(void)
     {
         for (uint8_t step = 0; step < tree_row_widths[row]; step++)
         {
-            uint8_t column = row & 1 ? tree_row_widths[row] - 1 - step : step;
-            uint32_t ball = 1u << (tree_row_starts[row] + column);
+            uint8_t  column = row & 1 ? tree_row_widths[row] - 1 - step : step;
+            uint32_t ball   = 1u << (tree_row_starts[row] + column);
             led_show_mask(settled | ball);
             Delay_Ms(80);
             settled |= ball;
@@ -782,9 +799,9 @@ static void show_hourglass(void)
     {
         for (uint8_t step = 0; step <= chamber_rows; step++)
         {
-            uint8_t top_rows = direction ? step : chamber_rows - step;
-            uint8_t bottom_rows = chamber_rows - top_rows;
-            uint32_t sand = tree_prefix_mask(top_rows);
+            uint8_t  top_rows    = direction ? step : chamber_rows - step;
+            uint8_t  bottom_rows = chamber_rows - top_rows;
+            uint32_t sand        = tree_prefix_mask(top_rows);
             for (uint8_t i = 0; i < bottom_rows; i++)
             {
                 sand |= tree_row_mask(TREE_ROW_COUNT - 1 - i);
@@ -888,8 +905,8 @@ static void show_candy_cane(void)
 {
     for (uint8_t step = 0; step < 12; step++)
     {
-        uint8_t lit_rows = step < 6 ? step + 1 : 11 - step;
-        uint32_t mask = 0;
+        uint8_t  lit_rows = step < 6 ? step + 1 : 11 - step;
+        uint32_t mask     = 0;
         for (uint8_t i = 0; i < lit_rows; i++)
         {
             mask |= tree_row_mask(candy_cane_rows[i]);
@@ -912,14 +929,13 @@ static void show_growing_tree(void)
 static void show_windmill(void)
 {
     static const int8_t directions[8][2] = {
-        {0, -2}, {1, -1}, {2, 0}, {1, 1},
-        {0, 2},  {-1, 1}, {-2, 0}, {-1, -1},
+        {0, -2}, {1, -1}, {2, 0}, {1, 1}, {0, 2}, {-1, 1}, {-2, 0}, {-1, -1},
     };
 
     for (uint8_t frame = 0; frame < 16; frame++)
     {
-        uint32_t mask = 0;
-        uint8_t rotation = frame % 8;
+        uint32_t mask     = 0;
+        uint8_t  rotation = frame % 8;
         for (uint8_t row = 0; row < TREE_ROW_COUNT; row++)
         {
             int8_t y = 2 * (int8_t)row - 8;
@@ -929,10 +945,10 @@ static void show_windmill(void)
                 for (uint8_t blade = 0; blade < 3; blade++)
                 {
                     uint8_t direction = (rotation + blade * 3) % 8;
-                    int16_t dx = directions[direction][0];
-                    int16_t dy = directions[direction][1];
-                    int16_t dot = x * dx + y * dy;
-                    int16_t cross = x * dy - y * dx;
+                    int16_t dx        = directions[direction][0];
+                    int16_t dy        = directions[direction][1];
+                    int16_t dot       = x * dx + y * dy;
+                    int16_t cross     = x * dy - y * dx;
                     if (dot >= 0 && cross >= -2 && cross <= 2)
                     {
                         mask |= 1u << (tree_row_starts[row] + column);
@@ -956,7 +972,7 @@ static void set_effect_position(uint8_t effect, uint8_t position)
 static void set_chase_positions(uint8_t step, uint8_t dot_count)
 {
     uint8_t cycle_length = LED_MATRIX_SIZE * 2 - 2;
-    uint8_t spacing = cycle_length / dot_count;
+    uint8_t spacing      = cycle_length / dot_count;
     for (uint8_t led = 0; led < LED_MATRIX_SIZE; led++)
     {
         led_duty_cycles[led] = 0;
@@ -964,9 +980,9 @@ static void set_chase_positions(uint8_t step, uint8_t dot_count)
 
     for (uint8_t dot = 0; dot < dot_count; dot++)
     {
-        uint8_t offset = dot * spacing;
-        uint8_t phase = (step + cycle_length - offset) % cycle_length;
-        uint8_t position = phase < LED_MATRIX_SIZE ? phase : cycle_length - phase;
+        uint8_t offset            = dot * spacing;
+        uint8_t phase             = (step + cycle_length - offset) % cycle_length;
+        uint8_t position          = phase < LED_MATRIX_SIZE ? phase : cycle_length - phase;
         led_duty_cycles[position] = effects[0][0];
     }
 }
@@ -998,15 +1014,15 @@ static void set_comet_positions(uint8_t head, uint8_t comet_count)
     }
 }
 
-int main()
+int main(void)
 {
     SystemInit();
     Delay_Ms(100);
 
-    // Init LED matrix
+    // All six pins start as floating inputs (every LED off).
     led_matrix_init();
 
-    // Init systick
+    // Start the 50 kHz scan interrupt.
     systick_init();
 
     while (1)
@@ -1060,9 +1076,8 @@ int main()
 
         // Cycle through color combinations and tree-wide patterns.
         const uint8_t color_modes[] = {
-            FONT_RED, FONT_ORANGE, FONT_YELLOW,
-            FONT_RED_ORANGE, FONT_ORANGE_YELLOW, FONT_RED_YELLOW,
-            FONT_TREE_OUTLINE, FONT_TREE_CORE,
+            FONT_RED,           FONT_ORANGE,     FONT_YELLOW,       FONT_RED_ORANGE,
+            FONT_ORANGE_YELLOW, FONT_RED_YELLOW, FONT_TREE_OUTLINE, FONT_TREE_CORE,
         };
         show_effect_marker(++effect_number);
         for (uint8_t repeat = 0; repeat < 2; repeat++)
